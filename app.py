@@ -1,8 +1,6 @@
 from pathlib import Path
 import streamlit as st
 import pandas as pd
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import URL
 import plotly.express as px
 import requests
 from streamlit_lottie import st_lottie
@@ -61,7 +59,7 @@ st.markdown("""
 
 
 # ==========================================
-# 2. UTILITAS LOTTIE & KONEKSI HYBRID (CLOUD / LOKAL / CSV)
+# 2. UTILITAS LOTTIE & PEMUATAN DATA (OPSI A: CSV / CSV.GZ)
 # ==========================================
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -77,95 +75,38 @@ def load_lottieurl(url: str):
         return None
 
 
-def _get_mysql_secrets():
-    try:
-        if "mysql" in st.secrets:
-            return dict(st.secrets["mysql"])
-    except Exception:
-        pass
-    return None
-
-
-@st.cache_resource
-def get_engine():
-    # 1. Prioritas utama: Cloud MySQL via Streamlit Secrets
-    cfg = _get_mysql_secrets()
-    if cfg:
-        url = URL.create(
-            drivername="mysql+pymysql",
-            username=cfg["root"],
-            password=cfg.get("password", ""),
-            host=cfg["host"],
-            port=int(cfg.get("port", 3307)),
-            database=cfg["database"],
-        )
-        connect_args = {"connect_timeout": 5}
-        if cfg.get("ssl"):
-            connect_args["ssl"] = {"ssl_mode": "REQUIRED"}
-        return create_engine(url, pool_pre_ping=True, connect_args=connect_args)
-
-    # 2. Prioritas kedua: MySQL lokal (XAMPP Port 3307) jika sedang dijalankan lokal
-    local_engine = create_engine(
-        "mysql+pymysql://root:@127.0.0.1:3307/proyek_distribusi",
-        pool_pre_ping=True,
-        connect_args={"connect_timeout": 2},
-    )
-    try:
-        with local_engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
-        return local_engine
-    except Exception:
-        return None
-
-
-def _load_table(table_name: str, order_col: str) -> pd.DataFrame:
-    # Coba tarik dari database (Cloud MySQL atau Lokal MySQL)
-    engine = get_engine()
-    if engine is not None:
-        try:
-            query = f"SELECT * FROM {table_name} ORDER BY {order_col} ASC"
-            return pd.read_sql(query, engine)
-        except Exception:
-            pass
-
-    # Fallback otomatis untuk Streamlit Cloud: baca file dari folder data/ atau root
+def _load_dataset(table_name: str) -> pd.DataFrame:
     candidates = [
-        BASE_DIR / "data" / f"{table_name}.parquet",
         BASE_DIR / "data" / f"{table_name}.csv.gz",
         BASE_DIR / "data" / f"{table_name}.csv",
-        BASE_DIR / f"{table_name}.parquet",
         BASE_DIR / f"{table_name}.csv.gz",
         BASE_DIR / f"{table_name}.csv",
     ]
     for path in candidates:
         if path.exists():
-            if path.suffix == ".parquet":
-                return pd.read_parquet(path)
             return pd.read_csv(path)
 
     st.error(
-        f"Sumber data `{table_name}` tidak ditemukan. "
-        "Di Streamlit Cloud, server tidak bisa mengakses MySQL lokal (`127.0.0.1:3307`).\n\n"
-        "**Solusi cepat:** Ekspor tabel `hasil_deteksi_ai3` dan `hasil_sistem_pakar` ke folder `data/` "
-        "di repo GitHub (format `.csv` atau `.csv.gz`), **atau** masukkan kredensial Cloud MySQL di **Streamlit Secrets**."
+        f"File data `{table_name}.csv.gz` atau `{table_name}.csv` tidak ditemukan.\n\n"
+        f"Pastikan file sudah di-push ke folder `data/` di repositori GitHub kamu."
     )
     st.stop()
 
 
 @st.cache_data
 def load_data_project1():
-    df = _load_table("hasil_deteksi_ai3", "tanggal_survei")
-    df["tanggal_survei"] = pd.to_datetime(df["tanggal_survei"])
-    df = df.sort_values("tanggal_survei", ascending=True)
-    df["Tahun"] = df["tanggal_survei"].dt.year
+    df = _load_dataset("hasil_deteksi_ai3")
+    tgl_dt = pd.to_datetime(df["tanggal_survei"])
+    df = df.assign(_tgl_sort=tgl_dt, Tahun=tgl_dt.dt.year)
+    df = df.sort_values("_tgl_sort", ascending=True).drop(columns=["_tgl_sort"]).reset_index(drop=True)
     return df
 
 
 @st.cache_data
 def load_data_project2():
-    df = _load_table("hasil_sistem_pakar", "bulan_tahun")
+    df = _load_dataset("hasil_sistem_pakar")
     df["tanggal"] = pd.to_datetime(df["bulan_tahun"])
-    df = df.sort_values("tanggal", ascending=True)
+    df = df.sort_values("tanggal", ascending=True).reset_index(drop=True)
     df["Tahun"] = df["tanggal"].dt.year
     df["Status_Neraca"] = df["neraca_perdagangan"].apply(lambda x: "Surplus" if x >= 0 else "Defisit")
     return df
