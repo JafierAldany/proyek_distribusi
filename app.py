@@ -1,8 +1,9 @@
+from pathlib import Path
 import streamlit as st
 import pandas as pd
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import URL
 import plotly.express as px
-import plotly.graph_objects as go
 import requests
 from streamlit_lottie import st_lottie
 
@@ -60,8 +61,11 @@ st.markdown("""
 
 
 # ==========================================
-# 2. UTILITAS LOTTIE & KONEKSI DATABASE MYSQL
+# 2. UTILITAS LOTTIE & KONEKSI HYBRID (CLOUD / LOKAL / CSV)
 # ==========================================
+BASE_DIR = Path(__file__).resolve().parent
+
+
 @st.cache_data
 def load_lottieurl(url: str):
     try:
@@ -73,27 +77,97 @@ def load_lottieurl(url: str):
         return None
 
 
+def _get_mysql_secrets():
+    try:
+        if "mysql" in st.secrets:
+            return dict(st.secrets["mysql"])
+    except Exception:
+        pass
+    return None
+
+
+@st.cache_resource
 def get_engine():
-    # Koneksi MySQL lokal (Port 3307, Database proyek_distribusi)
-    return create_engine('mysql+pymysql://root:@127.0.0.1:3307/proyek_distribusi')
+    # 1. Prioritas utama: Cloud MySQL via Streamlit Secrets
+    cfg = _get_mysql_secrets()
+    if cfg:
+        url = URL.create(
+            drivername="mysql+pymysql",
+            username=cfg["user"],
+            password=cfg.get("password", ""),
+            host=cfg["host"],
+            port=int(cfg.get("port", 3306)),
+            database=cfg["database"],
+        )
+        connect_args = {"connect_timeout": 5}
+        if cfg.get("ssl"):
+            connect_args["ssl"] = {"ssl_mode": "REQUIRED"}
+        return create_engine(url, pool_pre_ping=True, connect_args=connect_args)
+
+    # 2. Prioritas kedua: MySQL lokal (XAMPP Port 3307) jika sedang dijalankan lokal
+    local_engine = create_engine(
+        "mysql+pymysql://root:@127.0.0.1:3307/proyek_distribusi",
+        pool_pre_ping=True,
+        connect_args={"connect_timeout": 2},
+    )
+    try:
+        with local_engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return local_engine
+    except Exception:
+        return None
+
+
+def _load_table(table_name: str, order_col: str) -> pd.DataFrame:
+    # Coba tarik dari database (Cloud MySQL atau Lokal MySQL)
+    engine = get_engine()
+    if engine is not None:
+        try:
+            query = f"SELECT * FROM {table_name} ORDER BY {order_col} ASC"
+            return pd.read_sql(query, engine)
+        except Exception:
+            pass
+
+    # Fallback otomatis untuk Streamlit Cloud: baca file dari folder data/ atau root
+    candidates = [
+        BASE_DIR / "data" / f"{table_name}.parquet",
+        BASE_DIR / "data" / f"{table_name}.csv.gz",
+        BASE_DIR / "data" / f"{table_name}.csv",
+        BASE_DIR / f"{table_name}.parquet",
+        BASE_DIR / f"{table_name}.csv.gz",
+        BASE_DIR / f"{table_name}.csv",
+    ]
+    for path in candidates:
+        if path.exists():
+            if path.suffix == ".parquet":
+                return pd.read_parquet(path)
+            return pd.read_csv(path)
+
+    st.error(
+        f"Sumber data `{table_name}` tidak ditemukan. "
+        "Di Streamlit Cloud, server tidak bisa mengakses MySQL lokal (`127.0.0.1:3307`).\n\n"
+        "**Solusi cepat:** Ekspor tabel `hasil_deteksi_ai3` dan `hasil_sistem_pakar` ke folder `data/` "
+        "di repo GitHub (format `.csv` atau `.csv.gz`), **atau** masukkan kredensial Cloud MySQL di **Streamlit Secrets**."
+    )
+    st.stop()
 
 
 @st.cache_data
 def load_data_project1():
-    engine = get_engine()
-    query = "SELECT * FROM hasil_deteksi_ai3 ORDER BY tanggal_survei ASC"
-    df = pd.read_sql(query, engine)
-    df['Tahun'] = pd.to_datetime(df['tanggal_survei']).dt.year
+    df = _load_table("hasil_deteksi_ai3", "tanggal_survei")
+    df["tanggal_survei"] = pd.to_datetime(df["tanggal_survei"])
+    df = df.sort_values("tanggal_survei", ascending=True)
+    df["Tahun"] = df["tanggal_survei"].dt.year
     return df
 
 
 @st.cache_data
 def load_data_project2():
-    engine = get_engine()
-    query = "SELECT * FROM hasil_sistem_pakar ORDER BY bulan_tahun ASC"
-    df = pd.read_sql(query, engine)
-    df['tanggal'] = pd.to_datetime(df['bulan_tahun'])
-    df['Tahun'] = df['tanggal'].dt.year
+    df = _load_table("hasil_sistem_pakar", "bulan_tahun")
+    df["tanggal"] = pd.to_datetime(df["bulan_tahun"])
+    df = df.sort_values("tanggal", ascending=True)
+    df["Tahun"] = df["tanggal"].dt.year
+    df["Status_Neraca"] = df["neraca_perdagangan"].apply(lambda x: "Surplus" if x >= 0 else "Defisit")
     return df
 
 
@@ -168,22 +242,26 @@ with tab1:
 
     col1, col2, col3 = st.columns([2, 2, 2])
     with col1:
-        komoditas_list = sorted(df_p1['nama_komoditas'].unique())
+        komoditas_list = sorted(df_p1["nama_komoditas"].unique())
         pilihan_komoditas = st.selectbox("📦 Filter Komoditas:", komoditas_list)
 
     with col2:
-        df_filter_komoditas = df_p1[df_p1['nama_komoditas'] == pilihan_komoditas]
-        daftar_tahun = sorted(df_filter_komoditas['Tahun'].unique())
-        pilihan_tahun = st.slider(
-            "📅 Geser Tahun:",
-            min_value=int(min(daftar_tahun)),
-            max_value=int(max(daftar_tahun)),
-            value=int(min(daftar_tahun))
-        )
+        df_filter_komoditas = df_p1[df_p1["nama_komoditas"] == pilihan_komoditas]
+        daftar_tahun = sorted(df_filter_komoditas["Tahun"].unique())
+        if len(daftar_tahun) > 1:
+            pilihan_tahun = st.slider(
+                "📅 Geser Tahun:",
+                min_value=int(min(daftar_tahun)),
+                max_value=int(max(daftar_tahun)),
+                value=int(min(daftar_tahun))
+            )
+        else:
+            pilihan_tahun = int(daftar_tahun[0])
+            st.info(f"📅 Tahun tersedia: **{pilihan_tahun}**")
 
     with col3:
-        df_filter_final = df_filter_komoditas[df_filter_komoditas['Tahun'] == pilihan_tahun]
-        total_anomali = len(df_filter_final[df_filter_final['status_anomali_ai'] == 'Anomali'])
+        df_filter_final = df_filter_komoditas[df_filter_komoditas["Tahun"] == pilihan_tahun]
+        total_anomali = len(df_filter_final[df_filter_final["status_anomali_ai"] == "Anomali"])
         st.metric(
             label=f"Total Anomali ({pilihan_tahun})",
             value=f"{total_anomali} Kasus",
@@ -191,29 +269,29 @@ with tab1:
             delta_color="inverse" if total_anomali > 0 else "normal"
         )
 
-    max_harga_y = df_filter_komoditas['harga_catatan_petugas'].max() * 1.1
+    max_harga_y = df_filter_komoditas["harga_catatan_petugas"].max() * 1.1
 
     fig_p1 = px.scatter(
         df_filter_final,
-        x='tanggal_survei',
-        y='harga_catatan_petugas',
-        color='status_anomali_ai',
-        color_discrete_map={'Normal': '#FFCC80', 'Anomali': '#E65100'},
-        hover_data=['id_transaksi', 'nama_pasar', 'median_harian_pasar', 'deviasi_antar_pasar'],
+        x="tanggal_survei",
+        y="harga_catatan_petugas",
+        color="status_anomali_ai",
+        color_discrete_map={"Normal": "#FFCC80", "Anomali": "#E65100"},
+        hover_data=["id_transaksi", "nama_pasar", "median_harian_pasar", "deviasi_antar_pasar"],
         range_x=[f"{pilihan_tahun}-01-01", f"{pilihan_tahun}-12-31"],
         range_y=[0, max_harga_y],
         title=f"Pergerakan Harga: {pilihan_komoditas} (Tahun {pilihan_tahun})",
         labels={
-            'tanggal_survei': 'Tanggal Transaksi',
-            'harga_catatan_petugas': 'Harga (Rp)',
-            'status_anomali_ai': 'Status AI',
-            'nama_pasar': 'Pasar',
-            'median_harian_pasar': 'Median Harian (Rp)',
-            'deviasi_antar_pasar': 'Deviasi (%)'
+            "tanggal_survei": "Tanggal Transaksi",
+            "harga_catatan_petugas": "Harga (Rp)",
+            "status_anomali_ai": "Status AI",
+            "nama_pasar": "Pasar",
+            "median_harian_pasar": "Median Harian (Rp)",
+            "deviasi_antar_pasar": "Deviasi (%)"
         }
     )
 
-    fig_p1.update_traces(marker=dict(size=9, opacity=0.85, line=dict(width=1, color='white')))
+    fig_p1.update_traces(marker=dict(size=9, opacity=0.85, line=dict(width=1, color="white")))
     fig_p1.update_layout(
         font=dict(family="Poppins", size=12),
         title_font=dict(family="Poppins", size=16, color="#E65100"),
@@ -222,12 +300,12 @@ with tab1:
     st.plotly_chart(fig_p1, use_container_width=True)
 
     st.subheader(f"🚨 Rincian Transaksi Tak Wajar: {pilihan_komoditas} (Semua Tahun)")
-    df_anom_all = df_filter_komoditas[df_filter_komoditas['status_anomali_ai'] == 'Anomali']
+    df_anom_all = df_filter_komoditas[df_filter_komoditas["status_anomali_ai"] == "Anomali"]
     st.dataframe(
         df_anom_all[[
-            'id_transaksi', 'tanggal_survei', 'nama_pasar',
-            'harga_catatan_petugas', 'median_harian_pasar',
-            'deviasi_antar_pasar', 'reconstruction_error'
+            "id_transaksi", "tanggal_survei", "nama_pasar",
+            "harga_catatan_petugas", "median_harian_pasar",
+            "deviasi_antar_pasar", "reconstruction_error"
         ]],
         use_container_width=True,
         hide_index=True
@@ -244,9 +322,9 @@ with tab2:
     # 1. Ringkasan Metrik Makro (2016–2025)
     m1, m2, m3, m4 = st.columns(4)
     total_bulan = len(df_p2)
-    bulan_risiko_tinggi = len(df_p2[df_p2['tingkat_risiko'].isin(['Tinggi', 'Sangat Tinggi'])])
-    bulan_waspada = len(df_p2[df_p2['tingkat_risiko'] == 'Sedang'])
-    bulan_stabil = len(df_p2[df_p2['tingkat_risiko'] == 'Rendah'])
+    bulan_risiko_tinggi = len(df_p2[df_p2["tingkat_risiko"].isin(["Tinggi", "Sangat Tinggi"])])
+    bulan_waspada = len(df_p2[df_p2["tingkat_risiko"] == "Sedang"])
+    bulan_stabil = len(df_p2[df_p2["tingkat_risiko"] == "Rendah"])
 
     m1.metric("Periode Analisis", f"{total_bulan} Bulan", "2016 – 2025")
     m2.metric("Risiko Tinggi / Shock", f"{bulan_risiko_tinggi} Bulan", "Perlu Intervensi", delta_color="inverse")
@@ -261,32 +339,31 @@ with tab2:
     g1, g2 = st.columns(2)
     with g1:
         fig_kurs = px.line(
-            df_p2, x='tanggal', y='kurs_rupiah',
+            df_p2, x="tanggal", y="kurs_rupiah",
             title="Dinamika Kurs Rupiah (Rp/USD)",
-            labels={'tanggal': 'Periode', 'kurs_rupiah': 'Kurs (Rp/USD)'},
-            color_discrete_sequence=['#E65100']
+            labels={"tanggal": "Periode", "kurs_rupiah": "Kurs (Rp/USD)"},
+            color_discrete_sequence=["#E65100"]
         )
         fig_kurs.add_hline(y=15500, line_dash="dash", line_color="#BF360C", annotation_text="Batas Waspada Rp15.500")
         fig_kurs.update_layout(font=dict(family="Poppins", size=12), title_font=dict(color="#E65100"))
         st.plotly_chart(fig_kurs, use_container_width=True)
 
     with g2:
-        df_p2['Status_Neraca'] = df_p2['neraca_perdagangan'].apply(lambda x: 'Surplus' if x >= 0 else 'Defisit')
         fig_neraca = px.bar(
-            df_p2, x='tanggal', y='neraca_perdagangan',
-            color='Status_Neraca',
-            color_discrete_map={'Surplus': '#FFB74D', 'Defisit': '#D84315'},
+            df_p2, x="tanggal", y="neraca_perdagangan",
+            color="Status_Neraca",
+            color_discrete_map={"Surplus": "#FFB74D", "Defisit": "#D84315"},
             title="Neraca Perdagangan (Juta USD)",
-            labels={'tanggal': 'Periode', 'neraca_perdagangan': 'Neraca (Juta USD)'}
+            labels={"tanggal": "Periode", "neraca_perdagangan": "Neraca (Juta USD)"}
         )
         fig_neraca.update_layout(font=dict(family="Poppins", size=12), title_font=dict(color="#E65100"))
         st.plotly_chart(fig_neraca, use_container_width=True)
 
     fig_tpk = px.line(
-        df_p2, x='tanggal', y='tingkat_penghunian_kamar_persen',
+        df_p2, x="tanggal", y="tingkat_penghunian_kamar_persen",
         title="Tingkat Penghunian Kamar (TPK) Hotel (%) & Deteksi Musim Libur / Shock",
-        labels={'tanggal': 'Periode', 'tingkat_penghunian_kamar_persen': 'TPK (%)'},
-        color_discrete_sequence=['#F57C00']
+        labels={"tanggal": "Periode", "tingkat_penghunian_kamar_persen": "TPK (%)"},
+        color_discrete_sequence=["#F57C00"]
     )
     fig_tpk.add_hline(y=65, line_dash="dash", line_color="#E65100", annotation_text="Batas Demand-Pull (65%)")
     fig_tpk.add_hline(y=35, line_dash="dot", line_color="#5D4037", annotation_text="Batas Kontraksi / Shock (35%)")
@@ -315,7 +392,7 @@ with tab2:
     st.markdown(f"""
         <div style="background-color:#FFF3E0; padding:18px; border-radius:10px; border-left:6px solid #E65100; margin-top:10px;">
             <h4 style="color:#BF360C; margin:0 0 8px 0;">Hasil Inferensi: {status_sim}</h4>
-            <p style="margin:4px 0;"><b>Tingkat Risiko:</b> {risiko_sim} &nbsp;|&nbsp; <b>Certainty Factor (CF):</b> {int(cf_sim * 100)}%</p>
+            <p style="margin:4px 0;"><b>Tingkat Risiko:</b> {risiko_sim}  |  <b>Certainty Factor (CF):</b> {int(cf_sim * 100)}%</p>
             <p style="margin:8px 0 0 0;"><b>Rekomendasi Kebijakan:</b> {rekom_sim}</p>
         </div>
     """, unsafe_allow_html=True)
@@ -328,28 +405,34 @@ with tab2:
     with f1:
         pilihan_status = st.multiselect(
             "Filter Status Peringatan:",
-            options=sorted(df_p2['status_peringatan'].unique()),
-            default=sorted(df_p2['status_peringatan'].unique())
+            options=sorted(df_p2["status_peringatan"].unique()),
+            default=sorted(df_p2["status_peringatan"].unique())
         )
     with f2:
-        tahun_p2 = st.slider(
-            "Rentang Tahun Makro:",
-            min_value=int(df_p2['Tahun'].min()),
-            max_value=int(df_p2['Tahun'].max()),
-            value=(int(df_p2['Tahun'].min()), int(df_p2['Tahun'].max()))
-        )
+        min_thn_p2 = int(df_p2["Tahun"].min())
+        max_thn_p2 = int(df_p2["Tahun"].max())
+        if min_thn_p2 < max_thn_p2:
+            tahun_p2 = st.slider(
+                "Rentang Tahun Makro:",
+                min_value=min_thn_p2,
+                max_value=max_thn_p2,
+                value=(min_thn_p2, max_thn_p2)
+            )
+        else:
+            tahun_p2 = (min_thn_p2, max_thn_p2)
+            st.info(f"📅 Tahun tersedia: **{min_thn_p2}**")
 
     df_p2_filtered = df_p2[
-        (df_p2['status_peringatan'].isin(pilihan_status)) &
-        (df_p2['Tahun'].between(tahun_p2[0], tahun_p2[1]))
+        (df_p2["status_peringatan"].isin(pilihan_status)) &
+        (df_p2["Tahun"].between(tahun_p2[0], tahun_p2[1]))
     ]
 
     st.dataframe(
         df_p2_filtered[[
-            'bulan_tahun', 'kurs_rupiah', 'neraca_perdagangan',
-            'tingkat_penghunian_kamar_persen', 'status_musim_libur',
-            'status_peringatan', 'tingkat_risiko', 'certainty_factor',
-            'rekomendasi_kebijakan'
+            "bulan_tahun", "kurs_rupiah", "neraca_perdagangan",
+            "tingkat_penghunian_kamar_persen", "status_musim_libur",
+            "status_peringatan", "tingkat_risiko", "certainty_factor",
+            "rekomendasi_kebijakan"
         ]],
         use_container_width=True,
         hide_index=True
