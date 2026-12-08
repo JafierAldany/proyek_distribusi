@@ -93,10 +93,10 @@ def get_engine():
     if cfg:
         url = URL.create(
             drivername="mysql+pymysql",
-            username=cfg["user"],
+            username=cfg["root"],
             password=cfg.get("password", ""),
             host=cfg["host"],
-            port=int(cfg.get("port", 3306)),
+            port=int(cfg.get("port", 3307)),
             database=cfg["database"],
         )
         connect_args = {"connect_timeout": 5}
