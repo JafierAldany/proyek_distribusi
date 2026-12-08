@@ -1,3 +1,13 @@
 streamlit
+pandas
 SQLAlchemy>=2.0
+plotly
+requests
+streamlit-lottie
 pymysql
+
+# Hapus tanda # pada driver yang sesuai dengan database kamu:
+# pymysql               # MySQL / MariaDB
+# psycopg2-binary       # PostgreSQL
+# pyodbc                # SQL Server
+# (Jika memakai SQLite, tidak perlu tambahan driver)
