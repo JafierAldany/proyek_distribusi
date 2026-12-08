@@ -1,8 +1,5 @@
 streamlit
 pandas
-SQLAlchemy>=2.0
-pymysql
-cryptography
 plotly
 requests
 streamlit-lottie
